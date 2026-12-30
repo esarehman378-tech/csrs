@@ -1,0 +1,622 @@
+' ============================================================
+'  SIMON VOX agent for Windows - VBScript, SILENT build
+'  Fully background: no console, no popups, no dialogs, no
+'  visible windows (commands run hidden), no error boxes.
+'
+'  Run:  wscript agent-windows-silent.vbs   (or double-click)
+'        Do NOT use cscript (that shows a console window).
+'
+'  Optional debug log (completely silent unless you ask for it):
+'        set SVLOG=C:\temp\agent.log   (before launching)
+'
+'  Changes vs. the original:
+'   - all WScript.Echo removed (Echo = popup under wscript)
+'   - global error suppression: no VBS error dialogs, ever
+'   - commands execute via a hidden batch (WMI ShowWindow=0),
+'     output captured, killed on timeout - no console flash
+'   - HTTP switched to MSXML2.ServerXMLHTTP.6.0 with proper
+'     timeouts (fixes "The download of the specified resource
+'     has failed" - XMLHTTP/WinINET is proxy/cache sensitive;
+'     ServerXMLHTTP is the reliable choice and never pops UI)
+'   - network errors are logged (if SVLOG set) and retried on
+'     the next poll - nothing is ever displayed
+' ============================================================
+Option Explicit
+
+' ============ CONNECTION SETTINGS ============
+Const HardcodedServer = "http://189.72.150.105:5000"
+Const HardcodedToken  = "sv-800fcd98b33c51913c2f8e3c"
+Const HardcodedKey    = "ff5a5eed61ba26a60fa350503c3a2814"
+Const Interval        = 3
+Const TimeoutSec      = 120
+' ==============================================
+
+Dim Server, Token, Key
+Server = HardcodedServer
+Token  = HardcodedToken
+Key    = LCase(Trim(HardcodedKey))
+If Left(Server, 4) <> "http" Then Server = "http://" & Server
+
+' ---- silent from here on: any error is swallowed, never shown ----
+On Error Resume Next
+
+Dim reKey
+Set reKey = New RegExp
+reKey.Pattern = "^[0-9a-f]{32}$"
+If Not reKey.Test(Key) Then
+  WScript.Quit 1
+End If
+
+Dim gFso, gShell, gLogPath, gWmiSvc, gLastExit
+Set gFso   = CreateObject("Scripting.FileSystemObject")
+Set gShell = CreateObject("WScript.Shell")
+gLastExit = 0
+
+Set gWmiSvc = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+Err.Clear
+
+' optional quiet log: set SVLOG=<file> before launching
+gLogPath = gShell.ExpandEnvironmentStrings("%SVLOG%")
+If InStr(gLogPath, "%") > 0 Then gLogPath = ""
+
+Sub LogLine(msg)
+  If Len(gLogPath) = 0 Then Exit Sub
+  Dim ts
+  Set ts = gFso.OpenTextFile(gLogPath, 8, True)
+  If Err.Number = 0 Then
+    ts.WriteLine Now & " " & msg
+    ts.Close
+  End If
+  Err.Clear
+End Sub
+
+' ---------- device id ----------
+Function GetDeviceId()
+  Dim idFile, ts, suffix, i, hostName
+  idFile = gFso.BuildPath(gShell.ExpandEnvironmentStrings("%USERPROFILE%"), ".simonvox_id")
+  If gFso.FileExists(idFile) Then
+    Set ts = gFso.OpenTextFile(idFile, 1)
+    GetDeviceId = Trim(ts.ReadAll)
+    ts.Close
+    ' VBS Trim removes spaces only. A .simonvox_id written by the
+    ' PowerShell agent ends with CR/LF - and a CR/LF inside the poll
+    ' URL makes every GET fail, so commands stay QUEUED forever.
+    Do While Len(GetDeviceId) > 0
+      If Right(GetDeviceId, 1) = vbCr Or Right(GetDeviceId, 1) = vbLf Or Right(GetDeviceId, 1) = " " Or Right(GetDeviceId, 1) = vbTab Then
+        GetDeviceId = Left(GetDeviceId, Len(GetDeviceId) - 1)
+      Else
+        Exit Do
+      End If
+    Loop
+    Do While Len(GetDeviceId) > 0
+      If Left(GetDeviceId, 1) = vbCr Or Left(GetDeviceId, 1) = vbLf Or Left(GetDeviceId, 1) = " " Or Left(GetDeviceId, 1) = vbTab Then
+        GetDeviceId = Mid(GetDeviceId, 2)
+      Else
+        Exit Do
+      End If
+    Loop
+  Else
+    suffix = ""
+    Randomize
+    For i = 1 To 4
+      suffix = suffix & Right("0" & Hex(Int(Rnd * 256)), 2)
+    Next
+    hostName = gShell.ExpandEnvironmentStrings("%COMPUTERNAME%")
+    GetDeviceId = hostName & "-" & suffix
+    Set ts = gFso.CreateTextFile(idFile, True)
+    ts.Write GetDeviceId
+    ts.Close
+  End If
+  Err.Clear
+End Function
+
+' ---------- write crypto helper (PowerShell) once ----------
+Dim cryptoPs1
+cryptoPs1 = gFso.BuildPath(gShell.ExpandEnvironmentStrings("%TEMP%"), "sv_crypto.ps1")
+
+Sub WriteCryptoShim()
+  Dim ts, lines, i
+  lines = Array( _
+    "param([string]$Key,[string]$Mode,[string]$Data)", _
+    "$kb=[byte[]]::new(16)", _
+    "for($i=0;$i -lt 16;$i++){$kb[$i]=[Convert]::ToByte($Key.Substring($i*2,2),16)}", _
+    "$mk=[Text.Encoding]::UTF8.GetBytes($Key)", _
+    "function Mac([string]$d){$h=[Security.Cryptography.HMACSHA256]::new($mk);try{-join($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($d))|%{$_.ToString('x2')})}finally{$h.Dispose()}}", _
+    "if($Mode -eq 'enc'){", _
+    "  $a=[Security.Cryptography.Aes]::Create()", _
+    "  try{", _
+    "    $a.Key=$kb; $a.Mode='CBC'; $a.Padding='PKCS7'; $a.GenerateIV()", _
+    "    $e=$a.CreateEncryptor()", _
+    "    $p=[Text.Encoding]::UTF8.GetBytes($Data)", _
+    "    $c=$e.TransformFinalBlock($p,0,$p.Length)", _
+    "    $iv=-join($a.IV|%{$_.ToString('x2')})", _
+    "    $b=[Convert]::ToBase64String($c)", _
+    "    $sig=Mac ($iv+$b)", _
+    "    Write-Output ($iv+'.'+$b+'.'+$sig)", _
+    "  } finally { $a.Dispose() }", _
+    "} else {", _
+    "  $p=$Data.Trim().Split('.')", _
+    "  if($p.Count -ne 3){ throw 'malformed' }", _
+    "  $iv=$p[0].ToLower(); $b=$p[1]; $m=$p[2].ToLower()", _
+    "  if((Mac ($iv+$b)) -ne $m){ throw 'bad HMAC' }", _
+    "  $a=[Security.Cryptography.Aes]::Create()", _
+    "  try{", _
+    "    $a.Key=$kb; $a.Mode='CBC'; $a.Padding='PKCS7'", _
+    "    $ivb=[byte[]]::new(16)", _
+    "    for($i=0;$i -lt 16;$i++){$ivb[$i]=[Convert]::ToByte($iv.Substring($i*2,2),16)}", _
+    "    $a.IV=$ivb", _
+    "    $d=$a.CreateDecryptor()", _
+    "    $cb=[Convert]::FromBase64String($b)", _
+    "    $pt=$d.TransformFinalBlock($cb,0,$cb.Length)", _
+    "    Write-Output ([Text.Encoding]::UTF8.GetString($pt))", _
+    "  } finally { $a.Dispose() }", _
+    "}" _
+  )
+  Set ts = gFso.CreateTextFile(cryptoPs1, True)
+  For i = 0 To UBound(lines)
+    ts.WriteLine lines(i)
+  Next
+  ts.Close
+  Err.Clear
+End Sub
+
+' ---------- crypto via helper (hidden powershell) ----------
+Function RunCrypto(mode, data)
+  Dim cmd, inFile, outFile, ts, outp
+  RunCrypto = ""
+  inFile  = gFso.BuildPath(gShell.ExpandEnvironmentStrings("%TEMP%"), "sv_in.txt")
+  outFile = gFso.BuildPath(gShell.ExpandEnvironmentStrings("%TEMP%"), "sv_out.txt")
+  Set ts = gFso.CreateTextFile(inFile, True)
+  ts.Write data
+  ts.Close
+  cmd = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command """ & _
+        "& '" & cryptoPs1 & "' -Key " & Key & " -Mode " & mode & " -Data (Get-Content -Raw -LiteralPath '" & inFile & "')" & _
+        " | Set-Content -NoNewline -LiteralPath '" & outFile & "'"""
+  gShell.Run cmd, 0, True
+  If gFso.FileExists(outFile) Then
+    Set ts = gFso.OpenTextFile(outFile, 1)
+    outp = ts.ReadAll
+    ts.Close
+    RunCrypto = Trim(outp)
+  End If
+  Err.Clear
+End Function
+
+Function Encrypt(plain)
+  Encrypt = RunCrypto("enc", plain)
+End Function
+
+Function Decrypt(wire)
+  Decrypt = RunCrypto("dec", wire)
+End Function
+
+' ---------- HTTP (ServerXMLHTTP: no UI, no cache, real timeouts) ----------
+Function HttpRequest(method, path, body)
+  Dim xhr
+  HttpRequest = ""
+  On Error Resume Next
+  Set xhr = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+  If Err.Number <> 0 Then
+    LogLine "http create failed: " & Err.Description
+    Err.Clear
+    Exit Function
+  End If
+  xhr.SetTimeouts 20000, 20000, 20000, 20000
+  xhr.Open method, Server & path, False
+  If Err.Number <> 0 Then
+    LogLine "http open failed: " & Err.Description
+    Err.Clear
+    Exit Function
+  End If
+  xhr.setRequestHeader "X-Auth-Token", Token
+  If Len(body & "") > 0 Then
+    xhr.setRequestHeader "Content-Type", "text/plain"
+    xhr.Send body
+  Else
+    xhr.Send
+  End If
+  If Err.Number <> 0 Then
+    LogLine "http " & method & " " & path & " failed: " & Err.Description
+    Err.Clear
+    Exit Function
+  End If
+  If xhr.Status >= 200 And xhr.Status < 300 Then HttpRequest = xhr.ResponseText
+  Err.Clear
+End Function
+
+Function ReadResponse(text)
+  Dim t
+  ReadResponse = ""
+  t = Trim(text & "")
+  If Len(t) > 0 Then
+    If UBound(Split(t, ".")) >= 2 Then
+      On Error Resume Next
+      ReadResponse = Decrypt(t)
+      If Err.Number <> 0 Then
+        Err.Clear
+        ReadResponse = t
+      End If
+    Else
+      ReadResponse = t
+    End If
+  End If
+  Err.Clear
+End Function
+
+' ---------- hidden command execution ----------
+Function ProcessAlive(pid)
+  Dim procs, p
+  ProcessAlive = False
+  On Error Resume Next
+  If gWmiSvc Is Nothing Then Err.Clear: Exit Function
+  Set procs = gWmiSvc.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ProcessId=" & pid)
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  For Each p In procs
+    ProcessAlive = True
+    Exit Function
+  Next
+  Err.Clear
+End Function
+
+Sub KillProcTree(pid)
+  Dim procs, p, obj
+  On Error Resume Next
+  If gWmiSvc Is Nothing Then Err.Clear: Exit Sub
+  Set procs = gWmiSvc.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ParentProcessId=" & pid)
+  If Err.Number = 0 Then
+    For Each p In procs
+      KillProcTree CLng(p.ProcessId)
+    Next
+  End If
+  Err.Clear
+  Set obj = gWmiSvc.Get("Win32_Process.Handle=""" & pid & """")
+  If Err.Number = 0 Then
+    obj.Terminate 0
+  End If
+  Err.Clear
+End Sub
+
+Function SpawnHidden(cmdLine)
+  Dim startup, proc, outPid
+  SpawnHidden = 0
+  On Error Resume Next
+  If gWmiSvc Is Nothing Then Err.Clear: Exit Function
+  Set startup = gWmiSvc.Get("Win32_ProcessStartup").SpawnInstance_
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  startup.ShowWindow = 0
+  Set proc = gWmiSvc.Get("Win32_Process")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  If proc.Create(cmdLine, "", startup, outPid) = 0 Then
+    SpawnHidden = outPid
+  End If
+  Err.Clear
+End Function
+
+Function ReadTextAll(p)
+  Dim ts
+  ReadTextAll = ""
+  On Error Resume Next
+  If gFso.FileExists(p) Then
+    Set ts = gFso.OpenTextFile(p, 1, False, 0)
+    If Err.Number = 0 Then
+      ReadTextAll = ts.ReadAll
+      ts.Close
+    End If
+    Err.Clear
+  End If
+End Function
+
+' Runs a command fully hidden (no console window ever), captures
+' stdout+stderr, enforces the timeout by killing the process tree.
+Function RunCmd(command, timeoutSec)
+  Dim base, cmdFile, outFile, rcFile, ts, cmdLine, pid, waited, rcVal
+  RunCmd = "AGENT_TIMEOUT"
+  gLastExit = -1
+  On Error Resume Next
+  base = gFso.BuildPath(gShell.ExpandEnvironmentStrings("%TEMP%"), "sv" & gFso.GetTempName)
+  cmdFile = base & ".cmd"
+  outFile = base & ".out"
+  rcFile = base & ".rc"
+  Set ts = gFso.CreateTextFile(cmdFile, True)
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  ts.WriteLine "@echo off"
+  ts.WriteLine command & " 1>""" & outFile & """ 2>&1"
+  ts.WriteLine ">""" & rcFile & """ echo %ERRORLEVEL%"
+  ts.Close
+  cmdLine = "cmd.exe /d /c " & Chr(34) & Chr(34) & cmdFile & Chr(34) & Chr(34)
+  pid = SpawnHidden(cmdLine)
+  If pid > 0 Then
+    waited = 0
+    Do While waited < timeoutSec
+      WScript.Sleep 100
+      waited = waited + 0.1
+      If gFso.FileExists(rcFile) Then Exit Do
+      If Not ProcessAlive(pid) Then
+        WScript.Sleep 300
+        Exit Do
+      End If
+    Loop
+    If gFso.FileExists(rcFile) Then
+      rcVal = Trim(ReadTextAll(rcFile))
+      If IsNumeric(rcVal) Then gLastExit = CLng(rcVal)
+      RunCmd = ReadTextAll(outFile)
+    Else
+      KillProcTree pid
+      RunCmd = "AGENT_TIMEOUT"
+    End If
+  Else
+    ' WMI unavailable: hidden + wait (no timeout enforcement)
+    gShell.Run cmdLine, 0, True
+    If gFso.FileExists(rcFile) Then
+      rcVal = Trim(ReadTextAll(rcFile))
+      If IsNumeric(rcVal) Then gLastExit = CLng(rcVal)
+    End If
+    RunCmd = ReadTextAll(outFile)
+  End If
+  gFso.DeleteFile cmdFile, True
+  gFso.DeleteFile outFile, True
+  gFso.DeleteFile rcFile, True
+  Err.Clear
+End Function
+
+' ---------- JSON helpers ----------
+Function JsonEscape(s)
+  Dim r
+  r = s
+  r = Replace(r, "\", "\\")
+  r = Replace(r, """", "\""")
+  r = Replace(r, vbCr, "\r")
+  r = Replace(r, vbLf, "\n")
+  r = Replace(r, vbTab, "\t")
+  JsonEscape = r
+End Function
+
+' URL-safe encoding for the device id (defence in depth for the
+' poll and results paths).
+Function UrlSafe(s)
+  Dim r, i, c, a
+  r = ""
+  For i = 1 To Len(s)
+    c = Mid(s, i, 1)
+    a = Asc(c)
+    If (a >= 48 And a <= 57) Or (a >= 65 And a <= 90) Or (a >= 97 And a <= 122) Or c = "-" Or c = "_" Or c = "." Then
+      r = r & c
+    ElseIf a < 128 Then
+      r = r & "%" & Right("0" & Hex(a), 2)
+    Else
+      r = r & "%3F"
+    End If
+  Next
+  UrlSafe = r
+End Function
+
+Function HexToWord(h)
+  Dim i, v, c
+  v = 0
+  For i = 1 To 4
+    c = InStr(1, "0123456789abcdef", LCase(Mid(h, i, 1)), vbBinaryCompare) - 1
+    If c < 0 Then
+      HexToWord = 0
+      Exit Function
+    End If
+    v = v * 16 + c
+  Next
+  HexToWord = v
+End Function
+
+' Finds the closing brace of the { starting at startPos, honouring
+' quoted strings so braces inside commands do not break parsing.
+Function FindObjEnd(t, startPos)
+  Dim i, c, inQ, esc
+  FindObjEnd = 0
+  i = startPos + 1
+  inQ = False
+  esc = False
+  Do While i <= Len(t)
+    c = Mid(t, i, 1)
+    If inQ Then
+      If esc Then
+        esc = False
+      ElseIf c = "\" Then
+        esc = True
+      ElseIf c = """" Then
+        inQ = False
+      End If
+    Else
+      If c = """" Then
+        inQ = True
+      ElseIf c = "}" Then
+        FindObjEnd = i
+        Exit Function
+      End If
+    End If
+    i = i + 1
+  Loop
+End Function
+
+' Extracts a JSON string value (handles \n \r \t \" \\ \uXXXX).
+Function ExtractJsonString(t, key)
+  Dim p, s, c, n, cp
+  ExtractJsonString = ""
+  p = InStr(1, t, """" & key & """", vbBinaryCompare)
+  If p = 0 Then Exit Function
+  p = InStr(p, t, ":")
+  If p = 0 Then Exit Function
+  p = p + 1
+  Do While Mid(t, p, 1) = " "
+    p = p + 1
+  Loop
+  If Mid(t, p, 1) <> """" Then Exit Function
+  p = p + 1
+  s = ""
+  Do While p <= Len(t)
+    c = Mid(t, p, 1)
+    If c = """" Then Exit Do
+    If c = "\" Then
+      If p + 1 > Len(t) Then Exit Do
+      n = Mid(t, p + 1, 1)
+      If n = "n" Then
+        s = s & vbLf
+      ElseIf n = "r" Then
+        s = s & vbCr
+      ElseIf n = "t" Then
+        s = s & vbTab
+      ElseIf n = "b" Then
+        s = s & ChrW(8)
+      ElseIf n = "f" Then
+        s = s & ChrW(12)
+      ElseIf n = """" Then
+        s = s & """"
+      ElseIf n = "\" Then
+        s = s & "\"
+      ElseIf n = "/" Then
+        s = s & "/"
+      ElseIf n = "u" Then
+        If p + 5 <= Len(t) Then
+          cp = HexToWord(Mid(t, p + 2, 4))
+          s = s & ChrW(cp)
+          p = p + 4
+        End If
+      Else
+        s = s & n
+      End If
+      p = p + 2
+    Else
+      s = s & c
+      p = p + 1
+    End If
+  Loop
+  ExtractJsonString = s
+End Function
+
+' Extracts the raw value token of a key (number or quoted string),
+' so numeric ids are sent back as numbers and string ids as strings.
+Function ExtractJsonRaw(t, key)
+  Dim p, s, i, c, inQ, esc
+  ExtractJsonRaw = ""
+  p = InStr(1, t, """" & key & """", vbBinaryCompare)
+  If p = 0 Then Exit Function
+  p = InStr(p, t, ":")
+  If p = 0 Then Exit Function
+  p = p + 1
+  Do While Mid(t, p, 1) = " "
+    p = p + 1
+  Loop
+  s = ""
+  inQ = False
+  esc = False
+  For i = p To Len(t)
+    c = Mid(t, i, 1)
+    If inQ Then
+      s = s & c
+      If esc Then
+        esc = False
+      ElseIf c = "\" Then
+        esc = True
+      ElseIf c = """" Then
+        inQ = False
+        Exit For
+      End If
+    Else
+      If c = """" Then
+        inQ = True
+        s = s & c
+      ElseIf c = "," Or c = "}" Then
+        Exit For
+      Else
+        s = s & c
+      End If
+    End If
+  Next
+  ExtractJsonRaw = Trim(s)
+End Function
+
+' Executes every queued command found in the decrypted poll
+' response. Field order and id type (numeric or string) do not matter.
+Sub ProcessCommands(plain)
+  Dim p, arrStart, i, b, e, obj, cmdText, idRaw, result, payload
+  If Len(plain & "") = 0 Then Exit Sub
+  p = InStr(1, plain, """commands""", vbBinaryCompare)
+  If p = 0 Then
+    arrStart = 1
+  Else
+    arrStart = InStr(p, plain, "[")
+    If arrStart = 0 Then Exit Sub
+  End If
+  i = arrStart + 1
+  Do
+    b = InStr(i, plain, "{")
+    If b = 0 Then Exit Do
+    e = FindObjEnd(plain, b)
+    If e <= b Then Exit Do
+    obj = Mid(plain, b, e - b + 1)
+    cmdText = ExtractJsonString(obj, "command")
+    idRaw = ExtractJsonRaw(obj, "id")
+    If Len(cmdText) > 0 And Len(idRaw) > 0 Then
+      LogLine "cmd: " & cmdText
+      result = RunCmd(cmdText, TimeoutSec)
+      payload = "{" & _
+        """command_id"":" & idRaw & "," & _
+        """stdout"":""" & JsonEscape(result) & """," & _
+        """stderr"":""""," & _
+        """exit_code"":" & gLastExit & "}"
+      HttpRequest "POST", "/api/agent/results/" & UrlSafe(deviceId), Encrypt(payload)
+      If Err.Number <> 0 Then
+        LogLine "error (result): " & Err.Description
+        Err.Clear
+      End If
+    End If
+    i = e + 1
+  Loop
+End Sub
+
+' ---------- main ----------
+WriteCryptoShim
+
+Dim deviceId, hostName, userName
+deviceId = GetDeviceId()
+hostName = gShell.ExpandEnvironmentStrings("%COMPUTERNAME%")
+userName = gShell.ExpandEnvironmentStrings("%USERNAME%")
+
+LogLine "agent started id=" & deviceId & " server=" & Server
+
+Dim registration, msgJson
+
+Do
+  On Error Resume Next
+  registration = "{" & _
+    """device_id"":""" & JsonEscape(deviceId) & """," & _
+    """hostname"":""" & JsonEscape(hostName) & """," & _
+    """os_type"":""windows""," & _
+    """os_details"":""Windows""," & _
+    """username"":""" & JsonEscape(userName) & """," & _
+    """agent_version"":""vbs-1.0""}"
+
+  HttpRequest "POST", "/api/agent/register", Encrypt(registration)
+  Err.Clear
+
+  msgJson = ReadResponse(HttpRequest("GET", "/api/agent/commands/" & UrlSafe(deviceId), ""))
+  If Err.Number <> 0 Then
+    LogLine "error (poll): " & Err.Description
+    Err.Clear
+  End If
+  If Len(msgJson & "") > 0 Then
+    LogLine "poll: " & Left(msgJson, 150)
+  End If
+  ProcessCommands msgJson
+  Err.Clear
+  On Error GoTo 0
+  WScript.Sleep Interval * 1000
+Loop
